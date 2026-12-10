@@ -229,6 +229,81 @@ export async function getPayment(id: string): Promise<SqPayment> {
   return mapPayment(data.payment)
 }
 
+// --- Processing fees ------------------------------------------------------
+
+// What Square actually charged to take a payment, for Reports > Profits. Read
+// off the payment itself rather than worked out from a rate card, because the
+// rate is not one number: a foreign or business card costs more than a UK
+// debit card, and only Square knows which one the customer used.
+export type SqPaymentFee = {
+  paymentId: string
+  fee: number // minor units (pence); every entry summed, adjustments included
+  currency: string
+  /** When Square says the fee took effect, as YYYY-MM-DD. */
+  effectiveOn: string | null
+  /** "Visa debit", "Mastercard credit" - what kind of card it was, when Square says. */
+  card: string | null
+}
+
+type SqRawFeePayment = {
+  id: string
+  processing_fee?: Array<{ effective_at?: string; type?: string; amount_money?: { amount: number; currency: string } }>
+  card_details?: { card?: { card_brand?: string; card_type?: string } }
+}
+
+function words(raw: string | undefined): string {
+  if (!raw || raw.startsWith('UNKNOWN') || raw === 'OTHER_BRAND') return ''
+  return raw.toLowerCase().split('_').join(' ')
+}
+
+/** The fee on one payment, or null while Square has not yet assessed it - a
+ *  payment can sit a short while with no `processing_fee` at all. */
+export function mapPaymentFee(p: SqRawFeePayment): SqPaymentFee | null {
+  const entries = (p.processing_fee ?? []).filter((f) => f.amount_money && Number.isFinite(f.amount_money.amount))
+  if (entries.length === 0) return null
+  const currency = entries[0]!.amount_money!.currency
+  // Mixed currencies on one payment would be nonsense to add up; refuse it.
+  if (entries.some((f) => f.amount_money!.currency !== currency)) return null
+  const dates = entries.map((f) => f.effective_at?.slice(0, 10)).filter((d): d is string => !!d && /^\d{4}-\d{2}-\d{2}$/.test(d)).sort()
+  const brand = words(p.card_details?.card?.card_brand)
+  const type = words(p.card_details?.card?.card_type)
+  const card = [brand ? brand.replace(/\b\w/g, (c) => c.toUpperCase()) : '', type].filter(Boolean).join(' ') || null
+  return {
+    paymentId: p.id,
+    fee: entries.reduce((sum, f) => sum + f.amount_money!.amount, 0),
+    currency,
+    effectiveOn: dates.length ? dates[dates.length - 1]! : null,
+    card,
+  }
+}
+
+// Every payment Square holds created in the window, a hundred to a page. One
+// list call costs the same as one single-payment call, so a month's report is
+// one or two requests, not one per order. `complete` is false if the page cap
+// was hit before Square ran out of pages.
+export async function listPaymentFees(input: { beginTime: string; endTime: string; maxPages?: number }): Promise<{ fees: Map<string, SqPaymentFee>; complete: boolean }> {
+  const fees = new Map<string, SqPaymentFee>()
+  const creds = await resolveCredentials()
+  let cursor: string | undefined
+  for (let page = 0; page < (input.maxPages ?? 50); page++) {
+    const q = new URLSearchParams({ begin_time: input.beginTime, end_time: input.endTime, limit: '100', sort_order: 'ASC' })
+    if (cursor) q.set('cursor', cursor)
+    const data = await sqFetch<{ payments?: SqRawFeePayment[]; cursor?: string }>(`/v2/payments?${q.toString()}`, { creds })
+    for (const p of data.payments ?? []) {
+      const fee = mapPaymentFee(p)
+      if (fee) fees.set(p.id, fee)
+    }
+    cursor = data.cursor
+    if (!cursor) return { fees, complete: true }
+  }
+  return { fees, complete: false }
+}
+
+export async function getPaymentFee(id: string): Promise<SqPaymentFee | null> {
+  const data = await sqFetch<{ payment: SqRawFeePayment }>(`/v2/payments/${encodeURIComponent(id)}`)
+  return mapPaymentFee(data.payment)
+}
+
 // Charges a card token produced by the browser's Web Payments SDK. On-page card
 // entry only - the hosted checkout page charges the card itself.
 //

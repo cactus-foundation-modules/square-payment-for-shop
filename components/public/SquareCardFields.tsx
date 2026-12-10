@@ -2,10 +2,15 @@
 
 // Square's card fields, drawn on the shop's own checkout page. Registered on
 // shop's 'shop.checkout-payment-fields' extension point under the SQUARE method
-// id, and mounted by CheckoutPaymentClient once that method is chosen and its
-// intent has come back. Only used when the owner has set card entry to
-// "on-page"; the hosted-page mode never produces the clientFields this needs, so
-// this component is never rendered for it.
+// id, and mounted by CheckoutPaymentClient as soon as that method is chosen -
+// drawn from the publishable config on the checkout, with the order's own
+// amount merged in once "Place order" has created one. Only used when the owner
+// has set card entry to "on-page"; the hosted-page mode never produces the
+// client config this needs, so this component is never rendered for it.
+//
+// A form that will not build (Square's script blocked or never arriving) offers
+// Square's own hosted page instead, through shop's payOnProviderPage - see
+// hosted-fallback.ts for when.
 //
 // The card number is typed into Square's own iframes, served from Square's own
 // origins - the same arrangement as the hosted page, minus the trip. Nothing
@@ -17,6 +22,14 @@ import type { ShopCheckoutPaymentFieldsProps } from '@/modules/shop/components/p
 import { loadSquareSdk, stringField, type SqCard, type SqPayments } from '@/modules/square-payment-for-shop/components/public/square-sdk'
 import { readableOrGeneric } from '@/modules/square-payment-for-shop/components/public/square-messages'
 import { isDarkBackdrop } from '@/modules/square-payment-for-shop/components/public/backdrop'
+import { createCardReadiness } from '@/modules/square-payment-for-shop/components/public/card-readiness'
+import { HOSTED_FALLBACK_AFTER_MS, shouldOfferHostedFallback } from '@/modules/square-payment-for-shop/components/public/hosted-fallback'
+
+// How long a press of "Place order" will wait for a card form still being built
+// before giving up and saying so. Comfortably longer than a normal build on a
+// slow connection; short enough that a form which is never coming does not
+// leave the button spinning.
+const CARD_READY_WAIT_MS = 15_000
 
 // The card fields live inside Square's own iframes - several of them, one per
 // sensitive field - and neither the site's stylesheet nor its CSS variables
@@ -97,26 +110,38 @@ function cardStyle(palette: PanelPalette): Record<string, Record<string, string>
   }
 }
 
-export function SquareCardFields({ config, payer, onError, registerSubmit }: ShopCheckoutPaymentFieldsProps) {
+export function SquareCardFields({ config, payer, onError, registerSubmit, payOnProviderPage }: ShopCheckoutPaymentFieldsProps) {
   const containerRef = useRef<HTMLDivElement>(null)
   // The component's outermost element - where the backdrop measurement starts
   // (see isDarkBackdrop; everything inside it is this component's own paint).
   const outerRef = useRef<HTMLDivElement>(null)
   const cardRef = useRef<SqCard | null>(null)
   const paymentsRef = useRef<SqPayments | null>(null)
+  // What a press of "Place order" waits on while the form is still building.
+  // See card-readiness.ts.
+  const readinessRef = useRef(createCardReadiness())
   const [ready, setReady] = useState(false)
   // Whatever palette the card was actually built with - the panel behind the
   // iframes is painted from this, so the two can never disagree even when the
   // build fell back to a plainer attempt than the theme asked for.
   const [panel, setPanel] = useState<PanelPalette>(LIGHT_PANEL)
+  // The two ways a build can leave the shopper stranded: it gave up, or it has
+  // been going for longer than any ordinary build takes. Either one offers
+  // Square's own page instead (see hosted-fallback.ts). Both start afresh with
+  // every build.
+  const [buildFailed, setBuildFailed] = useState(false)
+  const [stalled, setStalled] = useState(false)
+  // A press of "Pay on Square's secure page instead" still being answered.
+  const [handingOver, setHandingOver] = useState(false)
 
   // Held in refs so the effects below can stay keyed on the things that actually
-  // change the card fields. All three props are new values on every render of
-  // the checkout - a keystroke in the contact box would otherwise tear the card
-  // fields down and build them again, mid-typing.
+  // change the card fields. All of these props can be new values on every
+  // render of the checkout - a keystroke in the contact box would otherwise
+  // tear the card fields down and build them again, mid-typing.
   const payerRef = useRef(payer)
   const registerRef = useRef(registerSubmit)
   const onErrorRef = useRef(onError)
+  const payOnProviderPageRef = useRef(payOnProviderPage)
 
   // Declared before every other effect on purpose: effects run in the order they
   // are written, so this is what guarantees the ones below are reading this
@@ -125,6 +150,7 @@ export function SquareCardFields({ config, payer, onError, registerSubmit }: Sho
     payerRef.current = payer
     registerRef.current = registerSubmit
     onErrorRef.current = onError
+    payOnProviderPageRef.current = payOnProviderPage
   })
 
   const applicationId = stringField(config, 'applicationId')
@@ -137,9 +163,29 @@ export function SquareCardFields({ config, payer, onError, registerSubmit }: Sho
   // back for the server to charge. Everything it throws is written for the
   // shopper, because that is where the message ends up.
   const submit = useCallback(async (callConfig: Record<string, unknown>): Promise<unknown> => {
-    const card = cardRef.current
-    const payments = paymentsRef.current
-    if (!card || !payments) throw new Error('The card payment form is not ready yet.')
+    let card = cardRef.current
+    let payments = paymentsRef.current
+    if (!card || !payments) {
+      // Pressed while the form is still being built - straight after the page
+      // loaded, or straight after picking card again. Wait for it rather than
+      // refusing, which is what this used to do.
+      const outcome = await readinessRef.current.wait(CARD_READY_WAIT_MS)
+      if (outcome.state === 'failed') throw new Error(outcome.message)
+      card = cardRef.current
+      payments = paymentsRef.current
+      if (outcome.state === 'timeout' || !card || !payments) {
+        // By now the way out has been on screen for a while (it is offered
+        // well inside this wait - see hosted-fallback.ts), so point at it
+        // where there is one rather than only saying to try again.
+        throw new Error(payOnProviderPageRef.current
+          ? "The card form is taking a while to load. You can pay on Square's secure page instead using the button under the card form, or check your connection and press Place order again."
+          : 'The card form is taking a while to load. Please check your connection, then press Place order again.')
+      }
+      // A form that has only just appeared cannot have a card typed into it,
+      // so ask for one rather than tokenising an empty form and relaying
+      // Square's complaint about it.
+      throw new Error('Please enter your card details, then place your order.')
+    }
 
     // Taken from what shop hands over at call time, NOT from the props this
     // component last rendered with. "Place order" creates the payment intent
@@ -195,13 +241,19 @@ export function SquareCardFields({ config, payer, onError, registerSubmit }: Sho
   }, [amount, currency])
 
   useEffect(() => {
+    // Never reassigned, but taken once so the cleanup below resets the same one.
+    const readiness = readinessRef.current
     if (!applicationId || !locationId) {
+      readiness.markFailed('Card payments are not set up correctly on this site.')
       onErrorRef.current('Card payments are not set up correctly on this site.')
       return
     }
 
     let cancelled = false
     let card: SqCard | null = null
+    // Started with the build and stopped by it finishing, so the way out is
+    // only offered once the form has had a fair chance to turn up.
+    const stallTimer = setTimeout(() => { if (!cancelled) setStalled(true) }, HOSTED_FALLBACK_AFTER_MS)
 
     async function mount() {
       const container = containerRef.current
@@ -264,21 +316,30 @@ export function SquareCardFields({ config, payer, onError, registerSubmit }: Sho
       card = created
       cardRef.current = created
       paymentsRef.current = payments
+      clearTimeout(stallTimer)
       setPanel(chosen)
       setReady(true)
+      readiness.markReady()
       onErrorRef.current(null)
     }
 
     mount().catch((err) => {
       if (cancelled) return
-      onErrorRef.current(err instanceof Error ? err.message : 'The card payment form could not be loaded.')
+      const message = err instanceof Error ? err.message : 'The card payment form could not be loaded.'
+      readiness.markFailed(message)
+      setBuildFailed(true)
+      onErrorRef.current(message)
     })
 
     return () => {
       cancelled = true
+      clearTimeout(stallTimer)
       cardRef.current = null
       paymentsRef.current = null
+      readiness.reset()
       setReady(false)
+      setBuildFailed(false)
+      setStalled(false)
       void card?.destroy?.()
     }
   }, [applicationId, locationId, environment])
@@ -306,6 +367,31 @@ export function SquareCardFields({ config, payer, onError, registerSubmit }: Sho
     if (!ready || !postcode) return
     cardRef.current?.configure?.({ postalCode: postcode })?.catch(() => {})
   }, [ready, postcode])
+
+  // A site whose Square settings are missing a piece never starts a build at
+  // all (see the early return in the mount effect), so it counts as failed
+  // from the first render rather than through state set inside that effect.
+  const notSetUp = !applicationId || !locationId
+  const offerHostedPage = shouldOfferHostedFallback({
+    available: typeof payOnProviderPage === 'function',
+    ready,
+    failed: buildFailed || notSetUp,
+    waitedMs: stalled ? HOSTED_FALLBACK_AFTER_MS : 0,
+  })
+
+  // Never rejects - shop's half catches everything and puts any refusal on the
+  // checkout's own error line - so all this has to do is hold the button down
+  // while it is asking and let it go again if the page did not move.
+  const payOnSquarePage = useCallback(async () => {
+    const handover = payOnProviderPageRef.current
+    if (!handover) return
+    setHandingOver(true)
+    try {
+      await handover()
+    } finally {
+      setHandingOver(false)
+    }
+  }, [])
 
   return (
     <div ref={outerRef} style={{ display: 'grid', gap: '0.5rem' }}>
@@ -343,10 +429,46 @@ export function SquareCardFields({ config, payer, onError, registerSubmit }: Sho
           🔒 Card details go straight to Square, encrypted - they never touch this site.
         </p>
       ) : (
+        // "Loading" only while something is still loading. A build that has
+        // given up says so, rather than promising a form that is not coming.
         <p style={{ color: 'var(--color-text-muted)', fontSize: '0.8125rem', margin: 0 }}>
-          Loading the card form…
+          {buildFailed || notSetUp ? 'The card form could not be loaded.' : 'Loading the card form…'}
         </p>
       )}
+      {/* The way out for a form that is not coming. Outside the forced-light
+          panel above, so it takes the page's own colours in either theme, and
+          announced politely when it appears - a shopper waiting on a form they
+          cannot see may well not be looking at this spot. */}
+      <div aria-live="polite">
+        {offerHostedPage && (
+          <div style={{ display: 'grid', gap: '0.5rem', justifyItems: 'start' }}>
+            <p style={{ color: 'var(--color-text-secondary)', fontSize: '0.875rem', margin: 0 }}>
+              Card form not loading?
+            </p>
+            <button
+              type="button"
+              onClick={() => { void payOnSquarePage() }}
+              disabled={handingOver}
+              aria-busy={handingOver || undefined}
+              style={{
+                background: 'var(--color-surface)',
+                // Secondary rather than muted while it is busy: a disabled
+                // control still has to be readable in both themes.
+                color: handingOver ? 'var(--color-text-secondary)' : 'var(--color-text)',
+                border: '1px solid var(--color-border)',
+                borderRadius: 8,
+                padding: '0.625rem 1rem',
+                font: 'inherit',
+                fontSize: '0.875rem',
+                fontWeight: 600,
+                cursor: handingOver ? 'progress' : 'pointer',
+              }}
+            >
+              {handingOver ? 'Taking you to Square…' : "Pay on Square's secure page instead"}
+            </button>
+          </div>
+        )}
+      </div>
     </div>
   )
 }

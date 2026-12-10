@@ -144,7 +144,15 @@ async function createIntent(order: ShpOrderDraft): Promise<ShpPaymentIntent> {
   const description = paymentDescription(settings.paymentDescription, order.orderNumber)
   const currency = order.currency.toUpperCase()
 
-  if (settings.cardEntry === 'on-page') {
+  // On a shop that takes cards on its own checkout, EXCEPT when the shopper has
+  // asked for Square's own page because the card fields here would not load (an
+  // ad blocker, a slow connection, Square's script never arriving). That request
+  // falls through to the hosted path below, unchanged: a payment link, a row
+  // carrying its id, and an approval URL to send them to. Square brings them
+  // back through the return route and the webhook settles it, exactly as on a
+  // shop set to hosted - shop always gives the fallback a fresh draft id of its
+  // own, so it never meets the on-page row for an earlier attempt.
+  if (settings.cardEntry === 'on-page' && order.preferRedirect !== true) {
     // A second intent for the same payment - the shopper reloaded the page and
     // picked the card again - gets the Square order it already has. The
     // idempotency key below hands back that same order anyway, and inserting a
@@ -411,6 +419,11 @@ export const squarePaymentProvider: ShpPaymentProvider = {
   // webhook and the return route both go through settleFromPayment, which
   // recognises a charge id and settles it there (see lib/settle.ts).
   settlesOrderCharges: true,
+  // createIntent always hands back Square's own page when shop asks for it
+  // (preferRedirect), so an on-page shop whose card fields will not load can
+  // still take the payment. The hosted path needs nothing the on-page one does
+  // not already have: the same access token and location.
+  redirectFallback: true,
   isAvailable,
   createIntent,
   confirmPayment,
